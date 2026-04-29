@@ -25,6 +25,42 @@ In the output, you'll find options to open the app in a
 
 You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
 
+## Variáveis de ambiente (obrigatório para APK/AAB)
+
+Este app **quebra na abertura** se as variáveis do Firebase não estiverem presentes no build.
+
+1. Crie o arquivo local a partir do exemplo:
+
+   ```bash
+   cp .env.example .env
+   ```
+
+2. Preencha no `.env`:
+
+   - `EXPO_PUBLIC_FIREBASE_API_KEY`
+   - `EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN`
+   - `EXPO_PUBLIC_FIREBASE_PROJECT_ID`
+   - `EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET`
+   - `EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID`
+   - `EXPO_PUBLIC_FIREBASE_APP_ID`
+
+3. Configure as mesmas variáveis no EAS (Dashboard ou CLI) para o ambiente usado no build (`preview`/`production`). Exemplo via CLI:
+
+   ```bash
+   eas env:create --name EXPO_PUBLIC_FIREBASE_API_KEY --value "SEU_VALOR" --environment production
+   eas env:create --name EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN --value "SEU_VALOR" --environment production
+   eas env:create --name EXPO_PUBLIC_FIREBASE_PROJECT_ID --value "SEU_VALOR" --environment production
+   eas env:create --name EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET --value "SEU_VALOR" --environment production
+   eas env:create --name EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID --value "SEU_VALOR" --environment production
+   eas env:create --name EXPO_PUBLIC_FIREBASE_APP_ID --value "SEU_VALOR" --environment production
+   ```
+
+4. Gere novo build depois de salvar as variáveis:
+
+   ```bash
+   eas build -p android --profile production
+   ```
+
 ## Get a fresh project
 
 When you're ready, run:
@@ -48,3 +84,4 @@ Join our community of developers creating universal apps.
 
 - [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
 - [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+# rdo-inteligente-app
