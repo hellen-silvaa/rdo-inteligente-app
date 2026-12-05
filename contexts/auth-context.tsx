@@ -68,7 +68,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           throw new Error('Firebase não configurado no build atual. Reinstale o APK novo.');
         }
         const credential = await createUserWithEmailAndPassword(auth, email, password);
-        await sendEmailVerification(credential.user, actionCodeSettings);
+        // A conta já existe neste ponto: falha no e-mail não pode derrubar o cadastro (há reenvio).
+        await sendEmailVerification(credential.user, actionCodeSettings).catch(() => undefined);
         return credential.user;
       },
       sendVerification: async () => {
@@ -96,6 +97,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return null;
         }
         await reload(auth.currentUser);
+        // Renova o token para as regras do Firestore enxergarem o e-mail verificado.
+        await auth.currentUser.getIdToken(true);
         const refreshed = auth.currentUser;
         setUser(refreshed);
         return refreshed;

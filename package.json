@@ -10,21 +10,29 @@
     "web": "expo start --web",
     "lint": "expo lint",
     "build:web": "expo export --platform web",
-    "deploy:web": "npm run build:web && npx firebase-tools deploy --only hosting"
+    "deploy:web": "npm run build:web && npx firebase-tools deploy --only hosting",
+    "local": "node scripts/local.mjs",
+    "ai": "node server/ai-server.mjs",
+    "test": "firebase emulators:exec --project demo-rdo \"node --test --test-concurrency=1 tests/chat.test.mjs tests/rules.test.mjs tests/cenarios.test.mjs\"",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@expo-google-fonts/barlow-condensed": "^0.4.1",
     "@expo/vector-icons": "^15.0.3",
     "@react-native-async-storage/async-storage": "~2.2.0",
     "@react-navigation/bottom-tabs": "^7.4.0",
     "@react-navigation/elements": "^2.6.3",
     "@react-navigation/native": "^7.1.8",
     "expo": "~54.0.33",
+    "expo-asset": "~12.0.14",
     "expo-av": "^16.0.8",
     "expo-constants": "~18.0.13",
     "expo-file-system": "~19.0.21",
     "expo-font": "~14.0.11",
     "expo-haptics": "~15.0.8",
     "expo-image": "~3.0.11",
+    "expo-image-manipulator": "~14.0.8",
+    "expo-image-picker": "~17.0.11",
     "expo-linking": "~8.0.11",
     "expo-location": "~19.0.8",
     "expo-print": "~15.0.8",
@@ -50,6 +58,7 @@
     "@types/react": "~19.1.0",
     "eslint": "^9.25.0",
     "eslint-config-expo": "~10.0.0",
+    "firebase-tools": "^15.38.1",
     "typescript": "~5.9.2"
   },
   "private": true

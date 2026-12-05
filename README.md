@@ -1,30 +1,68 @@
-# Welcome to your Expo app 👋
+# RDO Inteligente
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+Diário de obra (RDO) por texto ou voz, com IA rodando no próprio computador.
 
-## Get started
+## Rodar tudo localmente (sem custo e sem Firebase real)
 
+Pré-requisitos: Node 20+, Java 21 (emuladores) e [Ollama](https://ollama.com).
 
-1. Install dependencies
+```bash
+npm install
+npm install --prefix server
+ollama pull qwen2.5:7b
+npm run local
+```
 
-   ```bash
-   npm install
-   ```
+Abra http://localhost:8081. As contas de demonstração estão em `scripts/seed.mjs`.
 
-2. Start the app
+## Como o RDO funciona
 
-   ```bash
-   npx expo start
-   ```
+- Etapas: dia e clima, equipe e máquinas, serviços, eventos e materiais, fotos e revisão.
+- Engenheiro ou Gerente edita; Gerente ou Fiscal aprova ou devolve com motivo.
+- RDO aprovado não muda nem é apagado. Excluir um RDO não renumera os outros.
+- Fotos são reduzidas e guardadas no Firestore (sem Firebase Storage).
+- Avaliação, preços sugeridos e limites: `docs/AVALIACAO_E_PRECOS.md`.
 
-In the output, you'll find options to open the app in a
+## Assistente (chat)
 
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
+Botão laranja na tela do RDO: a pessoa escreve ou grava, o Qwen preenche os campos e o app diz o que falta. Nada é salvo sem revisão.
 
-You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
+## IA local
+
+| Função | Modelo | Origem |
+| --- | --- | --- |
+| Redação do RDO | Qwen 2.5 7B (via Ollama) | Alibaba, China |
+| Voz para texto | Whisper large-v3-turbo (cai para o small se não estiver baixado) | OpenAI (não é chinês), roda offline |
+
+Na primeira transcrição o Whisper small é baixado. O large-v3-turbo (cerca de 620 MB: `encoder_model_q4` e `decoder_model_merged_q4f16`) precisa ser colocado no cache do transformers.js. Em CPU, cada resposta leva de segundos a minutos.
+Para um PC mais fraco: `ollama pull qwen2.5:3b` e `AI_MODEL=qwen2.5:3b`.
+
+O servidor (`server/ai-server.mjs`) só aceita conexões do próprio computador. Para usar pelo celular
+na mesma rede, defina `AI_HOST=0.0.0.0`, `FIREBASE_API_KEY` (login obrigatório) e
+`EXPO_PUBLIC_AI_URL=http://IP_DO_PC:8787`. O tráfego é HTTP sem criptografia, e builds de release do
+Android bloqueiam HTTP; para produção use HTTPS.
+
+## Testes
+
+```bash
+npm run typecheck
+npm run lint
+npm test        # regras + 100 cenários no emulador (pare o npm run local antes)
+```
+
+## Publicar com o Firebase real (leia antes)
+
+As regras em `firestore.rules` substituem as atuais. Antes de publicar, confira nos dados existentes:
+
+- cada perfil fica em `usuarios/{uid}` com o campo `cargo`;
+- os e-mails em `equipe_autorizada` estão em minúsculas;
+- todos os usuários verificaram o e-mail;
+- o cargo `Adm` é atribuído manualmente no console.
+
+```bash
+npx firebase deploy --only firestore:rules
+npm run deploy:web
+```
 
 ## Variáveis de ambiente (obrigatório para APK/AAB)
 
@@ -61,28 +99,3 @@ Este app **quebra na abertura** se as variáveis do Firebase não estiverem pres
    ```bash
    eas build -p android --profile production
    ```
-
-## Get a fresh project
-
-When you're ready, run:
-
-```bash
-npm run reset-project
-```
-
-This command will move the starter code to the **app-example** directory and create a blank **app** directory where you can start developing.
-
-## Learn more
-
-To learn more about developing your project with Expo, look at the following resources:
-
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
-
-## Join the community
-
-Join our community of developers creating universal apps.
-
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
-# rdo-inteligente-app

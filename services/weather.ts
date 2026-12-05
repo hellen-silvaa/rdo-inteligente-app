@@ -1,4 +1,7 @@
 import * as Location from 'expo-location';
+import { Platform } from 'react-native';
+
+import { fetchWithRetry } from '@/services/http';
 
 type WeatherPeriod = {
   label: 'manhã' | 'tarde' | 'noite';
@@ -23,6 +26,8 @@ export type WeatherSummary = {
   updatedAt: string;
   current: {
     temperatureC: number | null;
+    humidity: number | null;
+    rainMm: number | null;
     feelsLikeC: number | null;
     condition: string;
     windSpeedKmh: number | null;
@@ -30,6 +35,7 @@ export type WeatherSummary = {
     isDay: boolean | null;
   };
   periods: WeatherPeriod[];
+  nextHours: WeatherHistoryPoint[];
   last12Hours: WeatherHistoryPoint[];
   summaryText: string;
 };
@@ -53,19 +59,6 @@ function weatherCodeToText(code: number): string {
   if (code === 95) return 'trovoadas';
   if (code === 96 || code === 99) return 'trovoadas com granizo';
   return 'condição climática não informada';
-}
-
-function parseLocalDateTime(isoDate: string, timezone?: string) {
-  const date = new Date(isoDate);
-  if (!timezone) {
-    return date;
-  }
-
-  return new Date(
-    date.toLocaleString('en-US', {
-      timeZone: timezone,
-    }),
-  );
 }
 
 function formatDistance(value: number | null, unit: string) {
@@ -95,6 +88,11 @@ function buildLocationLabel(
 }
 
 async function getNativeLocationLabel(latitude: number, longitude: number) {
+  // O navegador não oferece geocodificação reversa pelo expo-location.
+  if (Platform.OS === 'web') {
+    return null;
+  }
+
   try {
     const locations = await Location.reverseGeocodeAsync({ latitude, longitude });
     const place = locations[0];
@@ -113,23 +111,6 @@ async function getNativeLocationLabel(latitude: number, longitude: number) {
   }
 }
 
-function closestHourlyIndex(hours: string[], targetHour: number, timezone?: string) {
-  let bestIndex = 0;
-  let smallestDiff = Number.POSITIVE_INFINITY;
-
-  hours.forEach((hourIso, index) => {
-    const localDate = parseLocalDateTime(hourIso, timezone);
-    const hour = localDate.getHours();
-    const diff = Math.abs(hour - targetHour);
-    if (diff < smallestDiff) {
-      smallestDiff = diff;
-      bestIndex = index;
-    }
-  });
-
-  return bestIndex;
-}
-
 async function getLocationLabel(latitude: number, longitude: number) {
   const nativeLabel = await getNativeLocationLabel(latitude, longitude);
   if (nativeLabel) {
@@ -137,38 +118,7 @@ async function getLocationLabel(latitude: number, longitude: number) {
   }
 
   try {
-    const response = await fetch(
-      `https://geocoding-api.open-meteo.com/v1/reverse?latitude=${latitude}&longitude=${longitude}&language=pt&count=1`,
-    );
-
-    if (!response.ok) {
-      throw new Error('Geocoding primário indisponível.');
-    }
-
-    const data = (await response.json()) as {
-      results?: Array<{
-        name?: string;
-        admin1?: string;
-        admin2?: string;
-        admin3?: string;
-        country?: string;
-      }>;
-    };
-
-    const result = data.results?.[0];
-    if (!result) {
-      throw new Error('Sem resultado no geocoding primário.');
-    }
-
-    const label = buildLocationLabel(result.name, result.admin1 ?? result.admin2 ?? result.admin3, result.country) ?? result.name?.trim() ?? null;
-    if (!label) {
-      throw new Error('Geocoding primário sem label válido.');
-    }
-
-    return label;
-  } catch {
-    try {
-      const fallbackResponse = await fetch(
+      const fallbackResponse = await fetchWithRetry(
         `https://nominatim.openstreetmap.org/reverse?lat=${latitude}&lon=${longitude}&format=json&accept-language=pt-BR`,
         {
           headers: {
@@ -185,6 +135,8 @@ async function getLocationLabel(latitude: number, longitude: number) {
         name?: string;
         display_name?: string;
         address?: {
+          suburb?: string;
+          neighbourhood?: string;
           city?: string;
           town?: string;
           village?: string;
@@ -204,7 +156,8 @@ async function getLocationLabel(latitude: number, longitude: number) {
         fallbackData.address?.county ??
         fallbackData.address?.district ??
         null;
-      const label = buildLocationLabel(city, fallbackData.address?.state, fallbackData.address?.country);
+      const bairro = fallbackData.address?.suburb ?? fallbackData.address?.neighbourhood;
+      const label = buildLocationLabel(bairro && city ? `${bairro}, ${city}` : city, fallbackData.address?.state, fallbackData.address?.country);
 
       if (label) {
         return label;
@@ -218,16 +171,15 @@ async function getLocationLabel(latitude: number, longitude: number) {
         return fallbackData.display_name.split(',').slice(0, 2).join(',').trim();
       }
     } catch {
-      // fallback final amigável
-    }
-
-    return 'Local atual';
+    // fallback final amigável
   }
+
+  return 'Local atual';
 }
 
 export async function getApproximateCoordinatesByIp(): Promise<ApproximateCoordinates> {
   try {
-    const first = await fetch('https://ipwho.is/');
+    const first = await fetchWithRetry('https://ipwho.is/', { retries: 0 });
     if (first.ok) {
       const data = (await first.json()) as {
         success?: boolean;
@@ -256,7 +208,7 @@ export async function getApproximateCoordinatesByIp(): Promise<ApproximateCoordi
   }
 
   try {
-    const second = await fetch('https://ipapi.co/json/');
+    const second = await fetchWithRetry('https://ipapi.co/json/', { retries: 0 });
     if (!second.ok) {
       throw new Error('Serviço IP secundário indisponível.');
     }
@@ -288,7 +240,7 @@ export async function getApproximateCoordinatesByIp(): Promise<ApproximateCoordi
     // tenta um terceiro provedor
   }
 
-  const third = await fetch('https://ipinfo.io/json');
+  const third = await fetchWithRetry('https://ipinfo.io/json', { retries: 0 });
   if (!third.ok) {
     throw new Error('Serviço IP terciário indisponível.');
   }
@@ -317,19 +269,20 @@ export async function getApproximateCoordinatesByIp(): Promise<ApproximateCoordi
 }
 
 export async function getWeatherSummary(latitude: number, longitude: number): Promise<WeatherSummary> {
-  const response = await fetch(
-    `https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,is_day&hourly=temperature_2m,weather_code,precipitation_probability,wind_speed_10m&forecast_days=1&timezone=auto`,
+  const response = await fetchWithRetry(
+    `https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&current=temperature_2m,relative_humidity_2m,precipitation,apparent_temperature,weather_code,wind_speed_10m,is_day&hourly=temperature_2m,weather_code,precipitation_probability,wind_speed_10m&past_days=1&forecast_days=2&timezone=auto`,
   );
 
   if (!response.ok) {
-    const details = await response.text();
-    throw new Error(`Falha ao consultar clima (${response.status}): ${details}`);
+    throw new Error(`Falha ao consultar clima (${response.status}).`);
   }
 
   const data = (await response.json()) as {
     timezone?: string;
     current?: {
       temperature_2m?: number;
+      relative_humidity_2m?: number;
+      precipitation?: number;
       apparent_temperature?: number;
       weather_code?: number;
       wind_speed_10m?: number;
@@ -345,16 +298,15 @@ export async function getWeatherSummary(latitude: number, longitude: number): Pr
     hourly?: {
       time?: string[];
       temperature_2m?: number[];
-      weathercode?: number[];
+      weather_code?: number[];
       precipitation_probability?: number[];
       wind_speed_10m?: number[];
     };
   };
 
-  const timezone = data.timezone;
   const hourlyTimes = data.hourly?.time ?? [];
   const temperatures = data.hourly?.temperature_2m ?? [];
-  const weatherCodes = data.hourly?.weathercode ?? [];
+  const weatherCodes = data.hourly?.weather_code ?? [];
   const precipitations = data.hourly?.precipitation_probability ?? [];
   const windSpeeds = data.hourly?.wind_speed_10m ?? [];
 
@@ -363,11 +315,7 @@ export async function getWeatherSummary(latitude: number, longitude: number): Pr
   const currentWindSpeed = data.current?.wind_speed_10m ?? data.current_weather?.windspeed ?? null;
   const currentTime = data.current?.time ?? data.current_weather?.time ?? new Date().toISOString();
 
-  let feelsLike = data.current?.apparent_temperature ?? null;
-  if (feelsLike === null && hourlyTimes.length > 0 && temperatures.length > 0) {
-    const index = closestHourlyIndex(hourlyTimes, parseLocalDateTime(currentTime, timezone).getHours(), timezone);
-    feelsLike = temperatures[index] ?? null;
-  }
+  const feelsLike = data.current?.apparent_temperature ?? null;
 
   const periods: WeatherPeriod[] = [
     { label: 'manhã', temperatureC: null, condition: 'não informado', precipitationProbability: null, windSpeedKmh: null },
@@ -375,12 +323,14 @@ export async function getWeatherSummary(latitude: number, longitude: number): Pr
     { label: 'noite', temperatureC: null, condition: 'não informado', precipitationProbability: null, windSpeedKmh: null },
   ];
 
+  // Os horários vêm no fuso da obra ("AAAA-MM-DDTHH:00"), então comparamos o próprio texto.
+  const today = currentTime.slice(0, 10);
   [9, 15, 21].forEach((targetHour, periodIndex) => {
-    if (hourlyTimes.length === 0) {
+    const index = hourlyTimes.indexOf(`${today}T${String(targetHour).padStart(2, '0')}:00`);
+    if (index < 0) {
       return;
     }
 
-    const index = closestHourlyIndex(hourlyTimes, targetHour, timezone);
     periods[periodIndex] = {
       label: periods[periodIndex].label,
       temperatureC: temperatures[index] ?? null,
@@ -392,6 +342,8 @@ export async function getWeatherSummary(latitude: number, longitude: number): Pr
 
   const current = {
     temperatureC: currentTemperature,
+    humidity: data.current?.relative_humidity_2m ?? null,
+    rainMm: data.current?.precipitation ?? null,
     feelsLikeC: feelsLike,
     condition: weatherCodeToText(currentCode ?? -1),
     windSpeedKmh: currentWindSpeed,
@@ -426,20 +378,17 @@ export async function getWeatherSummary(latitude: number, longitude: number): Pr
     })
     .filter((point): point is WeatherHistoryPoint => point !== null);
 
-  const locationLabel = await getLocationLabel(latitude, longitude);
+  const fromHour = `${currentTime.slice(0, 13)}:00`;
+  const start = Math.max(0, hourlyTimes.findIndex((hour) => hour >= fromHour));
+  const nextHours = hourlyTimes.slice(start, start + 12).map((timeIso, offset) => ({
+    timeIso,
+    temperatureC: temperatures[start + offset] ?? null,
+    condition: weatherCodeToText(weatherCodes[start + offset] ?? -1),
+    precipitationProbability: precipitations[start + offset] ?? null,
+    windSpeedKmh: windSpeeds[start + offset] ?? null,
+  }));
 
-  const historyText =
-    last12Hours.length > 0
-      ? `Histórico últimas 12h: ${last12Hours
-          .map((point) => {
-            const hour = new Date(point.timeIso);
-            const label = Number.isNaN(hour.getTime())
-              ? '--:--'
-              : hour.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-            return `${label} ${formatDistance(point.temperatureC, '°C')}, ${point.condition}, chuva ${formatDistance(point.precipitationProbability, '%')}`;
-          })
-          .join(' | ')}`
-      : 'Histórico últimas 12h: não disponível';
+  const locationLabel = await getLocationLabel(latitude, longitude);
 
   const summaryText = [
     `Localização: ${locationLabel}`,
@@ -447,7 +396,6 @@ export async function getWeatherSummary(latitude: number, longitude: number): Pr
     `Manhã: ${formatDistance(periods[0].temperatureC, '°C')}, ${periods[0].condition}, chuva ${formatDistance(periods[0].precipitationProbability, '%')}`,
     `Tarde: ${formatDistance(periods[1].temperatureC, '°C')}, ${periods[1].condition}, chuva ${formatDistance(periods[1].precipitationProbability, '%')}`,
     `Noite: ${formatDistance(periods[2].temperatureC, '°C')}, ${periods[2].condition}, chuva ${formatDistance(periods[2].precipitationProbability, '%')}`,
-    historyText,
   ].join('\n');
 
   return {
@@ -457,6 +405,7 @@ export async function getWeatherSummary(latitude: number, longitude: number): Pr
     updatedAt: currentTime,
     current,
     periods,
+    nextHours,
     last12Hours,
     summaryText,
   };

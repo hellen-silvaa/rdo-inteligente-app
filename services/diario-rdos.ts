@@ -1,8 +1,14 @@
 import { collection, doc, getDoc, getDocs, query, serverTimestamp, updateDoc, where, writeBatch } from 'firebase/firestore';
 
 import { db } from '@/services/firebase';
+import { conteudoDoRdo } from '@/services/rdo-docs';
+import type { RdoDados, StatusRdo } from '@/services/rdo-model';
 
 export type DiarioObra = {
+  dados: RdoDados | null;
+  status: StatusRdo | null;
+  aprovadoNome: string | null;
+  motivoDevolucao: string | null;
   id: string;
   obraId: string;
   rdoNumero: number;
@@ -58,7 +64,13 @@ export async function getDiariosByObraId(obraId: string): Promise<DiarioObra[]> 
       usuario_email?: string | null;
     };
 
+      const extra = docSnapshot.data() as { dados?: RdoDados; status?: StatusRdo; aprovado_nome?: string; motivo_devolucao?: string };
+
       return {
+        dados: extra.dados ?? null,
+        status: extra.status ?? null,
+        aprovadoNome: extra.aprovado_nome ?? null,
+        motivoDevolucao: extra.motivo_devolucao ?? null,
         id: docSnapshot.id,
         obraId: data.obra_id ?? obraId,
         rdoNumero: data.rdo_numero ?? 0,
@@ -84,58 +96,35 @@ export async function getDiariosByObraId(obraId: string): Promise<DiarioObra[]> 
     });
 }
 
-export async function updateDiarioObra(diarioId: string, atividadesDia: string) {
+/** Editar um RDO devolvido o coloca de novo na fila de aprovação. */
+export async function updateDiarioObra(diarioId: string, dados: RdoDados, editorUid: string) {
   await updateDoc(doc(db, 'diarios_obras', diarioId), {
-    atividades_dia: atividadesDia,
+    ...conteudoDoRdo(dados),
+    status: 'enviado',
     editado_em: serverTimestamp(),
+    editado_por: editorUid,
   });
 }
 
-export async function deleteDiarioObra(diarioId: string, obraId: string) {
-  const diariosRef = collection(db, 'diarios_obras');
-  const diariosQueryByObraId = query(diariosRef, where('obra_id', '==', obraId));
-  const snapshotByObraId = await getDocs(diariosQueryByObraId);
+export async function aprovarDiario(diarioId: string, uid: string, nome: string) {
+  await updateDoc(doc(db, 'diarios_obras', diarioId), {
+    status: 'aprovado',
+    aprovado_por: uid,
+    aprovado_nome: nome,
+    aprovado_em: serverTimestamp(),
+  });
+}
 
-  const docsByObraId = snapshotByObraId.docs;
-  let docs = docsByObraId;
+export async function devolverDiario(diarioId: string, motivo: string) {
+  await updateDoc(doc(db, 'diarios_obras', diarioId), { status: 'devolvido', motivo_devolucao: motivo.trim() });
+}
 
-  if (docs.length === 0) {
-    const obraRef = doc(db, 'obras', obraId);
-    const diariosQueryByObraRef = query(diariosRef, where('obra_ref', '==', obraRef));
-    const snapshotByObraRef = await getDocs(diariosQueryByObraRef);
-    docs = snapshotByObraRef.docs;
-  }
-
-  const remainingDocs = docs
-    .filter((docSnapshot) => docSnapshot.id !== diarioId)
-    .sort((a, b) => {
-      const dataA = a.data();
-      const dataB = b.data();
-      const timeA = dataA.data_registro?.toDate?.()?.getTime?.() ?? 0;
-      const timeB = dataB.data_registro?.toDate?.()?.getTime?.() ?? 0;
-      if (timeA !== timeB) {
-        return timeA - timeB;
-      }
-
-      const rdoA = typeof dataA.rdo_numero === 'number' ? dataA.rdo_numero : 0;
-      const rdoB = typeof dataB.rdo_numero === 'number' ? dataB.rdo_numero : 0;
-      return rdoA - rdoB;
-    });
+// A numeração é oficial: excluir não renumera os demais (fica a lacuna, que serve de rastro).
+export async function deleteDiarioObra(diarioId: string) {
+  const fotos = await getDocs(collection(db, 'diarios_obras', diarioId, 'fotos'));
   const batch = writeBatch(db);
-
+  fotos.docs.forEach((foto) => batch.delete(foto.ref));
   batch.delete(doc(db, 'diarios_obras', diarioId));
-
-  remainingDocs.forEach((docSnapshot, index) => {
-    batch.update(doc(db, 'diarios_obras', docSnapshot.id), {
-      rdo_numero: index + 1,
-    });
-  });
-
-  batch.update(doc(db, 'obras', obraId), {
-    ultimo_rdo_numero: remainingDocs.length,
-    atualizado_em: serverTimestamp(),
-  });
-
   await batch.commit();
 }
 
@@ -148,9 +137,11 @@ export async function getObraById(obraId: string) {
   const data = snapshot.data() as {
     nome_obra?: string;
     ultimo_rdo_numero?: number;
+    arquivada?: boolean;
   };
 
   return {
+    arquivada: data.arquivada === true,
     id: snapshot.id,
     nome_obra: data.nome_obra ?? 'Obra sem nome',
     ultimo_rdo_numero: data.ultimo_rdo_numero ?? 0,

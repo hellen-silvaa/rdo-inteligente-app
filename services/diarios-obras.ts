@@ -1,69 +1,43 @@
-import {
-    collection,
-    doc,
-    runTransaction,
-    serverTimestamp,
-    type DocumentReference
-} from 'firebase/firestore';
+import { collection, doc, runTransaction, serverTimestamp } from 'firebase/firestore';
 
 import { db } from '@/services/firebase';
+import { type ClimaAutomatico, comNovaTentativa, documentoNovo } from '@/services/rdo-docs';
+import type { RdoDados } from '@/services/rdo-model';
 
-type CreateDiarioObraInput = {
+type CreateInput = {
   obraId: string;
-  atividadesDia: string;
-  efetivoEquipe?: string | null;
+  dados: RdoDados;
   userEmail: string;
-  userUid?: string | null;
-  climaResumo?: string | null;
-  climaResumoBruto?: string | null;
-  climaResumoHumanizado?: string | null;
-  climaLocalizacao?: string | null;
+  userUid: string;
+  clima: ClimaAutomatico;
 };
 
-type CreateDiarioObraResult = {
-  diarioId: string;
-  numeroRdo: number;
-};
+/** Cria o RDO e avança o contador da obra na mesma transação. */
+export async function createDiarioObra(input: CreateInput) {
+  const obraRef = doc(db, 'obras', input.obraId);
+  const diarioRef = doc(collection(db, 'diarios_obras'));
 
-export async function createDiarioObra(input: CreateDiarioObraInput): Promise<CreateDiarioObraResult> {
-  const obrasRef = collection(db, 'obras');
-  const diariosRef = collection(db, 'diarios_obras');
-  const obraDocRef = doc(obrasRef, input.obraId);
-  const diarioDocRef = doc(diariosRef);
-
-  const result = await runTransaction(db, async (transaction) => {
-    const obraSnapshot = await transaction.get(obraDocRef);
-    if (!obraSnapshot.exists()) {
-      throw new Error('Obra não encontrada para gerar o diário.');
+  return comNovaTentativa(() => runTransaction(db, async (transaction) => {
+    const obra = await transaction.get(obraRef);
+    if (!obra.exists()) {
+      throw new Error('Obra não encontrada.');
     }
 
-    const ultimoRdoNumero = obraSnapshot.data().ultimo_rdo_numero;
-    const proximoRdoNumero = typeof ultimoRdoNumero === 'number' ? ultimoRdoNumero + 1 : 1;
+    const numero = (obra.data().ultimo_rdo_numero ?? 0) + 1;
+    transaction.update(obraRef, { ultimo_rdo_numero: numero });
+    transaction.set(
+      diarioRef,
+      documentoNovo(input.dados, {
+        obraId: input.obraId,
+        obraRef,
+        numero,
+        email: input.userEmail,
+        uid: input.userUid,
+        agora: serverTimestamp(),
+        clima: input.clima,
+      }),
+    );
 
-    transaction.update(obraDocRef, {
-      ultimo_rdo_numero: proximoRdoNumero,
-    });
-
-    transaction.set(diarioDocRef, {
-      data_registro: serverTimestamp(),
-      atividades_dia: input.atividadesDia,
-      efetivo_equipe: input.efetivoEquipe ?? null,
-      obra_ref: obraDocRef as DocumentReference,
-      obra_id: input.obraId,
-      rdo_numero: proximoRdoNumero,
-      usuario_email: input.userEmail,
-      usuario_uid: input.userUid ?? null,
-      clima_resumo_bruto: input.climaResumoBruto ?? null,
-      clima_resumo_humanizado: input.climaResumoHumanizado ?? null,
-      clima_resumo: input.climaResumoHumanizado ?? input.climaResumoBruto ?? input.climaResumo ?? null,
-      clima_localizacao: input.climaLocalizacao ?? null,
-    });
-
-    return {
-      diarioId: diarioDocRef.id,
-      numeroRdo: proximoRdoNumero,
-    };
-  });
-
-  return result;
+    return { diarioId: diarioRef.id, numeroRdo: numero };
+  }));
 }

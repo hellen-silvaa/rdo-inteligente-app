@@ -1,0 +1,159 @@
+rules_version = '2';
+
+// Tudo é negado por padrão. Só usuários com e-mail verificado e que estão na
+// equipe da obra enxergam os dados dela.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function verificado() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function cargo() {
+      let perfil = /databases/$(database)/documents/usuarios/$(request.auth.uid);
+      return exists(perfil) ? get(perfil).data.cargo : '';
+    }
+
+    function membro(obra) {
+      return request.auth.token.email in obra.equipe_autorizada;
+    }
+
+    function textoValido(valor, maximo) {
+      return valor is string && valor.size() > 0 && valor.size() <= maximo;
+    }
+
+    function textoOpcional(valor, maximo) {
+      return valor == null || (valor is string && valor.size() <= maximo);
+    }
+
+    match /usuarios/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+
+      // O cargo Adm só pode ser atribuído por quem administra o Firebase (console).
+      allow create: if request.auth != null && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['uid', 'email', 'nome', 'cargo', 'crea', 'criado_em', 'atualizado_em'])
+        && request.resource.data.uid == uid
+        && request.resource.data.email == request.auth.token.email
+        && textoValido(request.resource.data.nome, 120)
+        && textoOpcional(request.resource.data.crea, 30)
+        && request.resource.data.cargo in ['Engenheiro', 'Gerente', 'Fiscal'];
+
+      // O próprio usuário nunca troca o cargo.
+      allow update: if request.auth != null && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nome', 'crea', 'atualizado_em'])
+        && textoValido(request.resource.data.nome, 120)
+        && textoOpcional(request.resource.data.crea, 30);
+    }
+
+    match /obras/{obraId} {
+      allow read: if verificado() && membro(resource.data);
+
+      allow create: if verificado()
+        && cargo() in ['Engenheiro', 'Gerente', 'Adm']
+        && request.resource.data.keys().hasOnly(['nome_obra', 'tipo', 'endereco', 'equipe_autorizada', 'ultimo_rdo_numero', 'criado_em'])
+        && textoOpcional(request.resource.data.get('tipo', null), 40)
+        && textoOpcional(request.resource.data.get('endereco', null), 300)
+        && textoValido(request.resource.data.nome_obra, 120)
+        && request.resource.data.equipe_autorizada is list
+        && request.resource.data.equipe_autorizada.size() <= 50
+        && membro(request.resource.data)
+        && request.resource.data.ultimo_rdo_numero == 0;
+
+      allow update: if verificado() && membro(resource.data) && (
+        // Novo RDO: o contador avança exatamente 1.
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ultimo_rdo_numero'])
+          && request.resource.data.ultimo_rdo_numero == resource.data.get('ultimo_rdo_numero', 0) + 1)
+        // Arquivar ou reativar.
+        || (cargo() in ['Engenheiro', 'Gerente', 'Adm']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['arquivada'])
+          && request.resource.data.arquivada is bool)
+        // Engenheiro/Gerente/Adm gerenciam a equipe, sem remover a si mesmos.
+        || (cargo() in ['Engenheiro', 'Gerente', 'Adm']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['equipe_autorizada'])
+          && request.resource.data.equipe_autorizada.size() <= 50
+          && membro(request.resource.data))
+      );
+
+      // Só some de vez a obra que nunca teve RDO; com histórico, apenas arquiva.
+      allow delete: if verificado() && membro(resource.data)
+        && cargo() in ['Engenheiro', 'Gerente', 'Adm']
+        && resource.data.get('ultimo_rdo_numero', 0) == 0;
+    }
+
+    match /diarios_obras/{diarioId} {
+      // Registros antigos podem ter só obra_ref, sem obra_id.
+      function obraDe(dados) {
+        return 'obra_id' in dados
+          ? get(/databases/$(database)/documents/obras/$(dados.obra_id)).data
+          : get(dados.obra_ref).data;
+      }
+
+      allow read: if verificado() && membro(obraDe(resource.data));
+
+      allow create: if verificado()
+        && membro(obraDe(request.resource.data))
+        && obraDe(request.resource.data).get('arquivada', false) == false
+        && request.resource.data.keys().hasOnly(['data_registro', 'atividades_dia', 'efetivo_equipe', 'obra_ref', 'obra_id',
+          'rdo_numero', 'usuario_email', 'usuario_uid', 'clima_resumo_bruto', 'clima_resumo_humanizado', 'clima_resumo',
+          'clima_localizacao', 'dados', 'status'])
+        && request.resource.data.status == 'enviado'
+        && request.resource.data.dados is map && request.resource.data.dados.size() <= 12
+        && request.resource.data.usuario_uid == request.auth.uid
+        && request.resource.data.usuario_email == request.auth.token.email
+        && request.resource.data.data_registro == request.time
+        && request.resource.data.obra_ref == /databases/$(database)/documents/obras/$(request.resource.data.obra_id)
+        && textoValido(request.resource.data.atividades_dia, 20000)
+        && textoOpcional(request.resource.data.efetivo_equipe, 2000)
+        && textoOpcional(request.resource.data.clima_resumo, 4000)
+        && textoOpcional(request.resource.data.clima_resumo_bruto, 4000)
+        && textoOpcional(request.resource.data.clima_resumo_humanizado, 4000)
+        && textoOpcional(request.resource.data.clima_localizacao, 300)
+        // Impede número repetido ou pulado: o contador da obra muda na mesma transação.
+        && request.resource.data.rdo_numero
+          == getAfter(/databases/$(database)/documents/obras/$(request.resource.data.obra_id)).data.ultimo_rdo_numero
+        && request.resource.data.rdo_numero == obraDe(request.resource.data).get('ultimo_rdo_numero', 0) + 1;
+
+      // Aprovado é definitivo: ninguém edita nem apaga.
+      allow update: if verificado() && membro(obraDe(resource.data))
+        && resource.data.get('status', '') != 'aprovado' && (
+        // Autor técnico corrige o conteúdo (volta para aprovação).
+        (cargo() in ['Engenheiro', 'Gerente']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['atividades_dia', 'efetivo_equipe', 'dados', 'status', 'editado_em', 'editado_por'])
+          && textoValido(request.resource.data.atividades_dia, 20000)
+          && request.resource.data.status == 'enviado'
+          && request.resource.data.editado_por == request.auth.uid)
+        // Gerente ou Fiscalização aprova.
+        || (cargo() in ['Gerente', 'Fiscal']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'aprovado_por', 'aprovado_nome', 'aprovado_em'])
+          && request.resource.data.status == 'aprovado'
+          && request.resource.data.aprovado_por == request.auth.uid
+          && request.resource.data.aprovado_em == request.time
+          && textoValido(request.resource.data.aprovado_nome, 120))
+        // ... ou devolve com motivo.
+        || (cargo() in ['Gerente', 'Fiscal']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'motivo_devolucao'])
+          && request.resource.data.status == 'devolvido'
+          && textoValido(request.resource.data.motivo_devolucao, 500))
+      );
+
+      allow delete: if verificado() && cargo() == 'Adm' && membro(obraDe(resource.data))
+        && resource.data.get('status', '') != 'aprovado';
+
+      match /fotos/{fotoId} {
+        function diario() {
+          return get(/databases/$(database)/documents/diarios_obras/$(diarioId)).data;
+        }
+
+        allow read: if verificado() && membro(obraDe(diario()));
+        allow create: if verificado() && membro(obraDe(diario())) && diario().get('status', '') != 'aprovado'
+          && request.resource.data.keys().hasOnly(['imagem', 'legenda', 'criado_por', 'criado_em'])
+          && textoValido(request.resource.data.imagem, 700000)
+          && request.resource.data.imagem.matches('data:image/jpeg;base64,.*')
+          && textoOpcional(request.resource.data.legenda, 200)
+          && request.resource.data.criado_por == request.auth.uid;
+        allow delete: if verificado() && cargo() == 'Adm' && membro(obraDe(diario()))
+          && diario().get('status', '') != 'aprovado';
+      }
+    }
+  }
+}

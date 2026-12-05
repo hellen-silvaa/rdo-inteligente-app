@@ -1,603 +1,268 @@
-import { Ionicons } from '@expo/vector-icons';
-import { Redirect, Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-    ActivityIndicator,
-    FlatList,
-    Modal,
-    Pressable,
-    RefreshControl,
-    StyleSheet,
-    Text,
-    TextInput,
-    View
-} from 'react-native';
+import { Redirect, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { useCallback, useState } from 'react';
+import { Modal, RefreshControl, StyleSheet, Text, View } from 'react-native';
 
-import { getAppPalette } from '@/constants/app-palette';
+import { Banner, Button, Card, Chips, DISPLAY, Heading, Input, Loading, Muted, Screen, Stat, ThemeToggle, usePalette } from '@/components/ui/kit';
 import { useAuth } from '@/contexts/auth-context';
-import { useThemeMode } from '@/contexts/theme-context';
-import { deleteDiarioObra, getDiariosByObraId, getObraById, updateDiarioObra, type DiarioObra } from '@/services/diario-rdos';
-import { exportDiarioToPdf } from '@/services/rdo-pdf';
-import { getUsuarioPerfilByEmail, getUsuarioPerfilByUid } from '@/services/usuarios';
+import { type DiarioObra, aprovarDiario, deleteDiarioObra, devolverDiario, getDiariosByObraId, getObraById } from '@/services/diario-rdos';
+import { addMembroObra, arquivarObra, excluirObra } from '@/services/obras';
+import { STATUS_LABEL, dataBr, gerarCsv, resumoObra, totalPessoas } from '@/services/rdo-model';
+import { exportDiarioToPdf, exportarCsv } from '@/services/rdo-pdf';
+import { getUsuarioPerfilByUid } from '@/services/usuarios';
 
-function normalizeRole(value: string) {
-  return value
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim()
-    .toLowerCase();
-}
+const FILTROS = [
+  { key: 'todos', label: 'Todos' },
+  { key: 'enviado', label: 'Aguardando' },
+  { key: 'devolvido', label: 'Devolvidos' },
+  { key: 'aprovado', label: 'Aprovados' },
+] as const;
 
-function hasEditPermission(cargo: string | null) {
-  if (!cargo) {
-    return false;
-  }
+type Aviso = { tone: 'danger' | 'success' | 'warning'; text: string };
 
-  const normalized = normalizeRole(cargo);
-  if (normalized === 'adm' || normalized.includes('administrador')) {
-    return false;
-  }
+const dataDoRdo = (rdo: DiarioObra) =>
+  rdo.dados ? dataBr(rdo.dados.dataRef) : rdo.dataRegistroIso ? new Date(rdo.dataRegistroIso).toLocaleDateString('pt-BR') : 'Sem data';
 
-  return normalized.includes('engenheiro') || normalized.includes('gerente');
-}
-
-function hasDeletePermission(cargo: string | null) {
-  if (!cargo) {
-    return false;
-  }
-
-  const normalized = normalizeRole(cargo);
-  return normalized === 'adm' || normalized.includes('administrador');
-}
-
-function formatDateLabel(iso: string | null) {
-  if (!iso) {
-    return 'Data não informada';
-  }
-
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
-    return 'Data não informada';
-  }
-
-  return date.toLocaleString('pt-BR', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
-export default function ObraDiariosScreen() {
-  const { user, loading } = useAuth();
-  const { resolvedScheme } = useThemeMode();
-  const palette = getAppPalette(resolvedScheme);
+export default function PainelObraScreen() {
   const router = useRouter();
-  const { obraId } = useLocalSearchParams<{ obraId?: string }>();
+  const palette = usePalette();
+  const { user, loading } = useAuth();
+  const { obraId, aviso: avisoInicial } = useLocalSearchParams<{ obraId: string; aviso?: string }>();
 
-  const [obraNome, setObraNome] = useState('Obra');
-  const [diarios, setDiarios] = useState<DiarioObra[]>([]);
-  const [editingTexts, setEditingTexts] = useState<Record<string, string>>({});
-  const [loadingPage, setLoadingPage] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [savingId, setSavingId] = useState<string | null>(null);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [canEditRdo, setCanEditRdo] = useState(false);
-  const [canDeleteRdo, setCanDeleteRdo] = useState(false);
-  const [profileLoading, setProfileLoading] = useState(true);
-  const [userCargo, setUserCargo] = useState<string | null>(null);
-  const [diarioToDelete, setDiarioToDelete] = useState<DiarioObra | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
+  const [obraNome, setObraNome] = useState('');
+  const [obraInfo, setObraInfo] = useState({ ultimoNumero: 0, arquivada: false });
+  const [removendoObra, setRemovendoObra] = useState(false);
+  const [rdos, setRdos] = useState<DiarioObra[] | null>(null);
+  const [perfil, setPerfil] = useState<{ cargo: string; nome: string } | null>(null);
+  const [filtro, setFiltro] = useState<string>('todos');
+  const [busca, setBusca] = useState('');
+  const [membro, setMembro] = useState('');
+  const [devolvendo, setDevolvendo] = useState<DiarioObra | null>(null);
+  const [motivo, setMotivo] = useState('');
+  const [excluindo, setExcluindo] = useState<DiarioObra | null>(null);
+  const [ocupado, setOcupado] = useState(false);
+  const [aviso, setAviso] = useState<Aviso | null>(
+    avisoInicial === 'salvo'
+      ? { tone: 'success', text: 'RDO salvo.' }
+      : avisoInicial === 'fotos'
+        ? { tone: 'warning', text: 'RDO salvo, mas alguma foto não foi enviada.' }
+        : null,
+  );
 
-  const isDeleteOnlyProfile = !profileLoading && canDeleteRdo && !canEditRdo;
-
-  const resolvedObraId = useMemo(() => {
-    if (Array.isArray(obraId)) {
-      return obraId[0];
+  const carregar = useCallback(async () => {
+    if (!user) return;
+    try {
+      const [obra, lista, dadosPerfil] = await Promise.all([getObraById(obraId), getDiariosByObraId(obraId), getUsuarioPerfilByUid(user.uid)]);
+      setObraNome(obra?.nome_obra ?? 'Obra');
+      setObraInfo({ ultimoNumero: obra?.ultimo_rdo_numero ?? 0, arquivada: obra?.arquivada ?? false });
+      setRdos(lista);
+      setPerfil(dadosPerfil);
+    } catch {
+      setRdos((atual) => atual ?? []);
+      setAviso({ tone: 'danger', text: 'Não foi possível carregar os RDOs desta obra.' });
     }
+  }, [obraId, user]);
 
-    return obraId;
-  }, [obraId]);
+  useFocusEffect(
+    useCallback(() => {
+      void carregar();
+    }, [carregar]),
+  );
 
-  const loadData = useCallback(async (isRefresh = false) => {
-    if (!resolvedObraId) {
-      setError('Obra não encontrada.');
-      setLoadingPage(false);
+  if (loading) return <Loading />;
+  if (!user) return <Redirect href="/login" />;
+  if (!user.emailVerified) return <Redirect href="/verify-email" />;
+  if (!rdos) return <Loading />;
+
+  const cargo = perfil?.cargo ?? '';
+  const edita = cargo === 'Engenheiro' || cargo === 'Gerente';
+  const aprova = cargo === 'Gerente' || cargo === 'Fiscal';
+  const exclui = cargo === 'Adm';
+  const resumo = resumoObra(rdos.map((rdo) => ({ dados: rdo.dados, status: rdo.status })));
+
+  const termo = busca.trim().toLowerCase();
+  const visiveis = [...rdos]
+    .reverse()
+    .filter((rdo) => filtro === 'todos' || rdo.status === filtro)
+    .filter((rdo) => `${rdo.rdoNumero} ${dataDoRdo(rdo)} ${rdo.atividadesDia}`.toLowerCase().includes(termo));
+
+  const fecharModal = () => {
+    setDevolvendo(null);
+    setExcluindo(null);
+  };
+
+  const executar = async (acao: () => Promise<void>, sucesso: string, falha: string) => {
+    setOcupado(true);
+    setAviso(null);
+    try {
+      await acao();
+      await carregar();
+      setAviso({ tone: 'success', text: sucesso });
+    } catch {
+      setAviso({ tone: 'danger', text: falha });
+    } finally {
+      setOcupado(false);
+      fecharModal();
+    }
+  };
+
+  const convidar = () => {
+    const email = membro.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setAviso({ tone: 'danger', text: 'Informe um e-mail válido.' });
       return;
     }
-
-    if (isRefresh) {
-      setRefreshing(true);
-    } else {
-      setLoadingPage(true);
-    }
-
-    setError(null);
-    setSuccess(null);
-
-    try {
-      const [obra, diariosList] = await Promise.all([getObraById(resolvedObraId), getDiariosByObraId(resolvedObraId)]);
-      if (obra) {
-        setObraNome(obra.nome_obra);
-      }
-      setDiarios(diariosList);
-      setEditingTexts(
-        diariosList.reduce<Record<string, string>>((acc, diario) => {
-          acc[diario.id] = diario.atividadesDia;
-          return acc;
-        }, {}),
-      );
-    } catch {
-      setError('Não foi possível carregar os RDOs desta obra.');
-    } finally {
-      setLoadingPage(false);
-      setRefreshing(false);
-    }
-  }, [resolvedObraId]);
-
-  useEffect(() => {
-    if (!loading) {
-      void loadData();
-    }
-  }, [loading, loadData]);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    const loadProfile = async () => {
-      if (!user?.uid) {
-        setCanEditRdo(false);
-        setCanDeleteRdo(false);
-        setUserCargo(null);
-        setProfileLoading(false);
-        return;
-      }
-
-      setProfileLoading(true);
-
-      try {
-        let profile = await getUsuarioPerfilByUid(user.uid);
-        if (!profile && user.email) {
-          profile = await getUsuarioPerfilByEmail(user.email);
-        }
-
-        if (cancelled) {
-          return;
-        }
-
-        const cargo = profile?.cargo ?? null;
-        setUserCargo(cargo);
-        setCanEditRdo(hasEditPermission(cargo));
-        setCanDeleteRdo(hasDeletePermission(cargo));
-      } catch {
-        if (!cancelled) {
-          setCanEditRdo(false);
-          setCanDeleteRdo(false);
-          setUserCargo(null);
-        }
-      } finally {
-        if (!cancelled) {
-          setProfileLoading(false);
-        }
-      }
-    };
-
-    void loadProfile();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [user?.email, user?.uid]);
-
-  if (loading) {
-    return (
-      <View style={styles.centered}>
-        <ActivityIndicator size="large" />
-      </View>
+    void executar(
+      async () => {
+        await addMembroObra(obraId, email);
+        setMembro('');
+      },
+      `${email} agora tem acesso a esta obra.`,
+      'Não foi possível adicionar à equipe.',
     );
-  }
+  };
 
-  if (!user) {
-    return <Redirect href="/login" />;
-  }
+  const csv = () =>
+    void exportarCsv(
+      'rdos.csv',
+      gerarCsv(rdos.map((rdo) => ({ numero: rdo.rdoNumero, dados: rdo.dados, status: rdo.status, texto: rdo.atividadesDia }))),
+    ).catch(() => setAviso({ tone: 'danger', text: 'Não foi possível exportar.' }));
 
-  const onSave = async (diario: DiarioObra) => {
-    if (!canEditRdo) {
-      setError('Somente engenheiro ou gerente podem editar e salvar RDO.');
-      return;
-    }
-
-    const text = editingTexts[diario.id]?.trim() ?? '';
-    if (!text) {
-      setError('O texto do RDO não pode ficar vazio.');
-      return;
-    }
-
-    setSavingId(diario.id);
-    setError(null);
-    setSuccess(null);
-
+  const temHistorico = obraInfo.ultimoNumero > 0;
+  const removerObra = async () => {
+    setOcupado(true);
     try {
-      await updateDiarioObra(diario.id, text);
-      setDiarios((current) => current.map((item) => (item.id === diario.id ? { ...item, atividadesDia: text } : item)));
-      setSuccess(`RDO #${diario.rdoNumero} atualizado com sucesso.`);
+      await (temHistorico ? arquivarObra(obraId, true) : excluirObra(obraId));
+      router.replace('/(tabs)');
     } catch {
-      setError('Falha ao atualizar o RDO.');
+      setAviso({ tone: 'danger', text: 'Não foi possível concluir. Verifique seu cargo e a conexão.' });
+      setRemovendoObra(false);
     } finally {
-      setSavingId(null);
+      setOcupado(false);
     }
   };
 
-  const onExport = async (diario: DiarioObra) => {
-    try {
-      const currentText = editingTexts[diario.id] ?? diario.atividadesDia;
-      await exportDiarioToPdf(obraNome, {
-        ...diario,
-        atividadesDia: currentText,
-      });
-    } catch {
-      setError('Não foi possível gerar o PDF deste RDO.');
-    }
-  };
-
-  const onConfirmDelete = async () => {
-    if (!diarioToDelete) {
-      return;
-    }
-
-    const targetObraId = diarioToDelete.obraId || resolvedObraId;
-    if (!targetObraId) {
-      setError('Não foi possível identificar a obra deste RDO para exclusão.');
-      return;
-    }
-
-    if (!canDeleteRdo) {
-      setError('Somente usuário com cargo Adm pode excluir RDO.');
-      return;
-    }
-
-    setDeletingId(diarioToDelete.id);
-    setError(null);
-    setSuccess(null);
-
-    try {
-      await deleteDiarioObra(diarioToDelete.id, targetObraId);
-      setSuccess(`RDO #${diarioToDelete.rdoNumero} excluído com sucesso.`);
-      setDiarioToDelete(null);
-      await loadData(true);
-    } catch {
-      setError('Não foi possível excluir o RDO.');
-    } finally {
-      setDeletingId(null);
-    }
-  };
+  const corStatus = { enviado: palette.warning, aprovado: palette.success, devolvido: palette.danger };
 
   return (
-    <View style={[styles.container, { backgroundColor: palette.background }]}> 
-      <Stack.Screen options={{ title: obraNome }} />
+    <Screen refreshControl={<RefreshControl refreshing={false} onRefresh={() => void carregar()} />}>
+      <View style={styles.row}>
+        <Button title="Obras" variant="ghost" icon="arrow-back" onPress={() => (router.canGoBack() ? router.back() : router.replace('/(tabs)'))} />
+        <ThemeToggle />
+      </View>
+      <Heading title={obraNome} subtitle="Painel da obra" />
+      {aviso ? <Banner tone={aviso.tone}>{aviso.text}</Banner> : null}
 
-      <View style={styles.headerRow}>
-        <View style={styles.headerText}>
-          <Text style={[styles.title, { color: palette.text }]}>{obraNome}</Text>
-          <Text style={[styles.subtitle, { color: palette.textMuted }]}>RDOs em ordem de registro</Text>
-        </View>
-
-        <Pressable style={[styles.backButton, { borderColor: palette.border, backgroundColor: palette.surface }]} onPress={() => router.back()}>
-          <Text style={[styles.backButtonText, { color: palette.text }]}>Voltar</Text>
-        </Pressable>
+      <View style={styles.stats}>
+        <Stat value={resumo.rdos} label="RDOs" />
+        <Stat value={resumo.pendentes} label="Pendentes" accent={resumo.pendentes > 0} />
+        <Stat value={resumo.homemHora} label="Homem-hora" />
+        <Stat value={resumo.diasImpraticaveis} label="Dias impraticáveis" />
+        <Stat value={resumo.acidentes} label="Acidentes" accent={resumo.acidentes > 0} />
       </View>
 
-      {error ? <Text style={[styles.error, { color: palette.danger }]}>{error}</Text> : null}
-      {success ? <Text style={[styles.success, { color: palette.success }]}>{success}</Text> : null}
-      {isDeleteOnlyProfile ? (
-        <Text style={[styles.warning, { color: palette.warningText }]}>
-          Perfil Adm ativo: você pode apenas apagar RDO. Edição e salvamento estão bloqueados.
-        </Text>
-      ) : null}
-      {!profileLoading && !canEditRdo && !canDeleteRdo ? (
-        <Text style={[styles.warning, { color: palette.warningText }]}>
-          Edição bloqueada para o cargo atual ({userCargo ?? 'não informado'}). Apenas engenheiro e gerente podem salvar alterações.
-        </Text>
-      ) : null}
-
-      {loadingPage ? (
-        <View style={styles.centered}>
-          <ActivityIndicator size="large" />
-        </View>
+      {obraInfo.arquivada ? (
+        <>
+          <Banner tone="warning">Obra arquivada: não recebe novos RDOs.</Banner>
+          {edita || exclui ? (
+            <Button title="Reativar obra" icon="refresh" loading={ocupado} onPress={() => void executar(() => arquivarObra(obraId, false), 'Obra reativada.', 'Não foi possível reativar.')} />
+          ) : null}
+        </>
       ) : (
-        <FlatList
-          data={diarios}
-          keyExtractor={(item) => item.id}
-          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void loadData(true)} />}
-          contentContainerStyle={styles.listContent}
-          ListEmptyComponent={<Text style={[styles.empty, { color: palette.textMuted }]}>Nenhum RDO encontrado para esta obra.</Text>}
-          renderItem={({ item }) => (
-            <View style={[styles.card, { borderColor: palette.border, backgroundColor: palette.surface }]}>
-              <View style={styles.cardHeader}>
-                <View>
-                  <Text style={[styles.cardTitle, { color: palette.text }]}>RDO #{item.rdoNumero}</Text>
-                  <Text style={[styles.cardMeta, { color: palette.textMuted }]}>{formatDateLabel(item.dataRegistroIso)}</Text>
-                </View>
-
-                {canDeleteRdo ? (
-                  <Pressable
-                    style={[
-                      styles.deleteIconButton,
-                      { borderColor: palette.danger, backgroundColor: palette.chipBackground },
-                      deletingId === item.id && styles.buttonDisabled,
-                    ]}
-                    onPress={() => setDiarioToDelete(item)}
-                    disabled={deletingId === item.id}>
-                    <Ionicons name="trash-outline" size={20} color={palette.danger} />
-                  </Pressable>
-                ) : null}
-              </View>
-
-              <Text style={[styles.fieldLabel, { color: palette.text }]}>Editar RDO</Text>
-              <TextInput
-                value={editingTexts[item.id] ?? item.atividadesDia}
-                onChangeText={(text) =>
-                  setEditingTexts((current) => ({
-                    ...current,
-                    [item.id]: text,
-                  }))
-                }
-                multiline
-                editable={canEditRdo}
-                placeholderTextColor={palette.textMuted}
-                style={[styles.textArea, { borderColor: palette.border, color: palette.text, backgroundColor: palette.background }]}
-              />
-
-              <View style={styles.actionRow}>
-                <Pressable
-                  style={[styles.pdfButton, styles.actionButton, { backgroundColor: palette.primary }]}
-                  onPress={() => void onExport(item)}>
-                  <Text style={[styles.actionButtonText, { color: palette.primaryText }]}>PDF</Text>
-                </Pressable>
-
-                <Pressable
-                  style={[
-                    styles.saveButton,
-                    styles.actionButton,
-                    { backgroundColor: palette.success },
-                    (savingId === item.id || !canEditRdo) && styles.buttonDisabled,
-                  ]}
-                  onPress={() => void onSave(item)}
-                  disabled={savingId === item.id || !canEditRdo}>
-                  <Text style={[styles.actionButtonText, { color: palette.successText }]}>{savingId === item.id ? 'Salvando...' : 'Salvar'}</Text>
-                </Pressable>
-              </View>
-            </View>
-          )}
-        />
+        <Button title="Novo RDO" icon="add" onPress={() => router.push({ pathname: '/rdo/[obraId]', params: { obraId } })} />
       )}
 
-      <Modal
-        transparent
-        visible={Boolean(diarioToDelete)}
-        animationType="fade"
-        onRequestClose={() => setDiarioToDelete(null)}>
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.modalCard, { borderColor: palette.border, backgroundColor: palette.surface }]}>
-            <Text style={[styles.modalTitle, { color: palette.text }]}>Deseja deletar mesmo?</Text>
-            <Text style={[styles.modalSubtitle, { color: palette.textMuted }]}>
-              {diarioToDelete ? `RDO #${diarioToDelete.rdoNumero} será apagado permanentemente.` : ''}
-            </Text>
+      <Chips options={FILTROS} value={filtro} onChange={setFiltro} />
+      <Input value={busca} onChangeText={setBusca} placeholder="Buscar por número, data ou palavra" />
 
-            <View style={styles.modalActions}>
-              <Pressable style={[styles.modalButton, styles.modalCancel, { borderColor: palette.border, backgroundColor: palette.background }]} onPress={() => setDiarioToDelete(null)}>
-                <Text style={[styles.modalCancelText, { color: palette.text }]}>Não</Text>
-              </Pressable>
+      {visiveis.length === 0 ? <Muted>{rdos.length === 0 ? 'Nenhum RDO nesta obra ainda.' : 'Nenhum RDO com esse filtro.'}</Muted> : null}
 
-              <Pressable
-                style={[styles.modalButton, styles.modalDelete, { backgroundColor: palette.danger }, deletingId && styles.buttonDisabled]}
-                onPress={() => void onConfirmDelete()}
-                disabled={Boolean(deletingId)}>
-                <Text style={[styles.modalDeleteText, { color: palette.dangerText }]}>{deletingId ? 'Apagando...' : 'Sim, apagar'}</Text>
-              </Pressable>
-            </View>
+      {visiveis.map((rdo) => (
+        <Card key={rdo.id}>
+          <View style={styles.row}>
+            <Text style={[styles.numero, { color: palette.text }]}>RDO #{rdo.rdoNumero}</Text>
+            {rdo.status ? <Text style={[styles.status, { color: corStatus[rdo.status], borderColor: corStatus[rdo.status] }]}>{STATUS_LABEL[rdo.status]}</Text> : null}
+          </View>
+          <Muted>
+            {dataDoRdo(rdo)}
+            {rdo.dados ? ` · ${totalPessoas(rdo.dados)} pessoas` : ''}
+            {rdo.status === 'aprovado' && rdo.aprovadoNome ? ` · aprovado por ${rdo.aprovadoNome}` : ''}
+          </Muted>
+          {rdo.status === 'devolvido' && rdo.motivoDevolucao ? <Banner tone="danger">Devolvido: {rdo.motivoDevolucao}</Banner> : null}
+          <Text style={[styles.texto, { color: palette.text }]} numberOfLines={8}>{rdo.atividadesDia}</Text>
+
+          <View style={styles.actions}>
+            <Button title="PDF" variant="secondary" icon="document-text-outline" onPress={() => void exportDiarioToPdf(obraNome, rdo).catch(() => setAviso({ tone: 'danger', text: 'Não foi possível gerar o PDF.' }))} />
+            {edita && rdo.status !== 'aprovado' ? (
+              <Button title="Editar" variant="secondary" icon="create-outline" onPress={() => router.push({ pathname: '/rdo/[obraId]', params: { obraId, rdoId: rdo.id } })} />
+            ) : null}
+            {aprova && rdo.status && rdo.status !== 'aprovado' ? (
+              <>
+                <Button title="Aprovar" icon="checkmark" disabled={ocupado} onPress={() => void executar(() => aprovarDiario(rdo.id, user.uid, perfil?.nome || user.email || 'Aprovador'), `RDO #${rdo.rdoNumero} aprovado.`, 'Não foi possível aprovar.')} />
+                <Button title="Devolver" variant="ghost" icon="return-up-back" onPress={() => { setMotivo(''); setDevolvendo(rdo); }} />
+              </>
+            ) : null}
+            {exclui && rdo.status !== 'aprovado' ? <Button title="Excluir" variant="ghost" icon="trash-outline" onPress={() => setExcluindo(rdo)} /> : null}
+          </View>
+        </Card>
+      ))}
+
+      {rdos.length > 0 ? <Button title="Exportar planilha (CSV)" variant="ghost" icon="download-outline" onPress={csv} /> : null}
+
+      {edita || exclui ? (
+        <Card>
+          <Input label="Convidar para a equipe" value={membro} onChangeText={setMembro} autoCapitalize="none" keyboardType="email-address" placeholder="colega@empresa.com" />
+          <Button title="Adicionar" variant="secondary" icon="person-add-outline" onPress={convidar} disabled={ocupado} />
+        </Card>
+      ) : null}
+
+      {(edita || exclui) && !obraInfo.arquivada ? (
+        <Button title={temHistorico ? 'Arquivar obra' : 'Excluir obra'} variant="ghost" icon={temHistorico ? 'archive-outline' : 'trash-outline'} onPress={() => setRemovendoObra(true)} />
+      ) : null}
+
+      <Modal transparent visible={removendoObra} animationType="fade" onRequestClose={() => setRemovendoObra(false)}>
+        <View style={styles.backdrop}>
+          <View style={[styles.modal, { backgroundColor: palette.surface }]}>
+            <Text style={[styles.numero, { color: palette.text }]}>{temHistorico ? 'Arquivar obra?' : 'Excluir obra?'}</Text>
+            <Muted>
+              {temHistorico
+                ? `"${obraNome}" sai da lista. Os RDOs ficam guardados e você pode reativar depois.`
+                : `"${obraNome}" nunca teve RDO e será apagada de forma permanente.`}
+            </Muted>
+            <Button title="Cancelar" variant="secondary" onPress={() => setRemovendoObra(false)} />
+            <Button title={temHistorico ? 'Sim, arquivar' : 'Sim, excluir'} variant="danger" loading={ocupado} onPress={() => void removerObra()} />
           </View>
         </View>
       </Modal>
-    </View>
+
+      <Modal transparent visible={Boolean(devolvendo || excluindo)} animationType="fade" onRequestClose={fecharModal}>
+        <View style={styles.backdrop}>
+          <View style={[styles.modal, { backgroundColor: palette.surface }]}>
+            <Text style={[styles.numero, { color: palette.text }]}>{devolvendo ? `Devolver RDO #${devolvendo.rdoNumero}` : `Excluir RDO #${excluindo?.rdoNumero}?`}</Text>
+            {devolvendo ? (
+              <Input label="O que precisa ser corrigido" value={motivo} onChangeText={setMotivo} multiline maxLength={500} placeholder="Motivo da devolução" />
+            ) : (
+              <Muted>Apaga o relatório e as fotos de forma permanente. O número fica vago; os demais não mudam.</Muted>
+            )}
+            <Button title="Cancelar" variant="secondary" onPress={fecharModal} />
+            {devolvendo ? (
+              <Button title="Confirmar devolução" loading={ocupado} disabled={!motivo.trim()} onPress={() => void executar(() => devolverDiario(devolvendo.id, motivo), 'RDO devolvido para correção.', 'Não foi possível devolver.')} />
+            ) : (
+              <Button title="Sim, excluir" variant="danger" loading={ocupado} onPress={() => excluindo && void executar(() => deleteDiarioObra(excluindo.id), `RDO #${excluindo.rdoNumero} excluído.`, 'Não foi possível excluir.')} />
+            )}
+          </View>
+        </View>
+      </Modal>
+    </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    paddingHorizontal: 16,
-    paddingTop: 56,
-    backgroundColor: '#f8fafc',
-  },
-  centered: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  headerRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'flex-start',
-    gap: 12,
-    marginBottom: 16,
-  },
-  headerText: {
-    flex: 1,
-  },
-  title: {
-    fontSize: 24,
-    fontWeight: '700',
-    color: '#111827',
-  },
-  subtitle: {
-    marginTop: 4,
-    color: '#6b7280',
-  },
-  backButton: {
-    borderWidth: 1,
-    borderColor: '#d1d5db',
-    borderRadius: 999,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    backgroundColor: '#ffffff',
-  },
-  backButtonText: {
-    fontWeight: '600',
-    color: '#111827',
-  },
-  error: {
-    marginBottom: 10,
-    color: '#b91c1c',
-    fontWeight: '600',
-  },
-  success: {
-    marginBottom: 10,
-    color: '#166534',
-    fontWeight: '600',
-  },
-  warning: {
-    marginBottom: 10,
-    color: '#92400e',
-    fontWeight: '600',
-  },
-  listContent: {
-    paddingBottom: 24,
-  },
-  empty: {
-    textAlign: 'center',
-    color: '#6b7280',
-    marginTop: 24,
-  },
-  card: {
-    borderWidth: 1,
-    borderColor: '#d1d5db',
-    borderRadius: 14,
-    backgroundColor: '#ffffff',
-    padding: 14,
-    marginBottom: 12,
-  },
-  cardHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'flex-start',
-    gap: 12,
-    marginBottom: 12,
-  },
-  cardTitle: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: '#111827',
-  },
-  cardMeta: {
-    marginTop: 4,
-    color: '#6b7280',
-  },
-  deleteIconButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 999,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: '#fecaca',
-    backgroundColor: '#fef2f2',
-  },
-  pdfButton: {
-    backgroundColor: '#1d4ed8',
-  },
-  fieldLabel: {
-    marginBottom: 6,
-    color: '#111827',
-    fontWeight: '600',
-  },
-  textArea: {
-    minHeight: 120,
-    borderWidth: 1,
-    borderColor: '#d1d5db',
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 10,
-    textAlignVertical: 'top',
-    color: '#111827',
-    backgroundColor: '#fff',
-  },
-  actionRow: {
-    flexDirection: 'row',
-    gap: 10,
-    marginTop: 12,
-  },
-  actionButton: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderRadius: 10,
-    minHeight: 44,
-    paddingVertical: 12,
-  },
-  saveButton: {
-    backgroundColor: '#065f46',
-  },
-  actionButtonText: {
-    color: '#ffffff',
-    fontWeight: '700',
-  },
-  buttonDisabled: {
-    opacity: 0.6,
-  },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(15, 23, 42, 0.45)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 20,
-  },
-  modalCard: {
-    width: '100%',
-    maxWidth: 360,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: '#e5e7eb',
-    backgroundColor: '#ffffff',
-    padding: 16,
-  },
-  modalTitle: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: '#111827',
-  },
-  modalSubtitle: {
-    marginTop: 8,
-    color: '#4b5563',
-  },
-  modalActions: {
-    flexDirection: 'row',
-    gap: 10,
-    marginTop: 16,
-  },
-  modalButton: {
-    flex: 1,
-    minHeight: 42,
-    borderRadius: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  modalCancel: {
-    borderWidth: 1,
-    borderColor: '#d1d5db',
-    backgroundColor: '#ffffff',
-  },
-  modalDelete: {
-    backgroundColor: '#b91c1c',
-  },
-  modalCancelText: {
-    color: '#111827',
-    fontWeight: '600',
-  },
-  modalDeleteText: {
-    color: '#ffffff',
-    fontWeight: '700',
-  },
+  row: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 10 },
+  stats: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  numero: { fontSize: 24, fontFamily: DISPLAY, textTransform: 'uppercase' },
+  status: { fontSize: 10, fontWeight: '800', textTransform: 'uppercase', letterSpacing: 0.8, borderWidth: 1.5, borderRadius: 99, paddingHorizontal: 10, paddingVertical: 4, overflow: 'hidden' },
+  texto: { fontSize: 14, lineHeight: 20 },
+  actions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.65)', alignItems: 'center', justifyContent: 'center', padding: 20 },
+  modal: { width: '100%', maxWidth: 400, borderRadius: 8, padding: 20, gap: 12 },
 });

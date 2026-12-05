@@ -1,20 +1,20 @@
 import ReactNativeAsyncStorage from '@react-native-async-storage/async-storage';
 import { getApp, getApps, initializeApp } from 'firebase/app';
-import { getAuth, initializeAuth } from 'firebase/auth';
-import { getFirestore } from 'firebase/firestore';
+import { connectAuthEmulator, getAuth, initializeAuth } from 'firebase/auth';
+import { connectFirestoreEmulator, getFirestore } from 'firebase/firestore';
+import { Platform } from 'react-native';
 
-function getEnv(name: string) {
-  const value = process.env[name]?.trim();
-  return value && value.length > 0 ? value : '';
+function clean(value: string | undefined) {
+  return value?.trim() ?? '';
 }
 
 const firebaseConfig = {
-  apiKey: getEnv('EXPO_PUBLIC_FIREBASE_API_KEY'),
-  authDomain: getEnv('EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN'),
-  projectId: getEnv('EXPO_PUBLIC_FIREBASE_PROJECT_ID'),
-  storageBucket: getEnv('EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET'),
-  messagingSenderId: getEnv('EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID'),
-  appId: getEnv('EXPO_PUBLIC_FIREBASE_APP_ID'),
+  apiKey: clean(process.env.EXPO_PUBLIC_FIREBASE_API_KEY),
+  authDomain: clean(process.env.EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN),
+  projectId: clean(process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID),
+  storageBucket: clean(process.env.EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET),
+  messagingSenderId: clean(process.env.EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID),
+  appId: clean(process.env.EXPO_PUBLIC_FIREBASE_APP_ID),
 };
 
 export const isFirebaseConfigured = Object.values(firebaseConfig).every((value) => value.length > 0);
@@ -66,9 +66,17 @@ function getReactNativePersistence(storage: {
   };
 }
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+// Sem configuração usamos valores fictícios para o app abrir e mostrar o aviso, em vez de travar.
+const app = getApps().length > 0
+  ? getApp()
+  : initializeApp(isFirebaseConfigured ? firebaseConfig : { apiKey: 'nao-configurado', projectId: 'demo-sem-config', appId: 'x' });
 
 export const auth = (() => {
+  // No navegador a persistência padrão (IndexedDB) é a correta.
+  if (Platform.OS === 'web') {
+    return getAuth(app);
+  }
+
   try {
     return initializeAuth(app, {
       persistence: getReactNativePersistence(ReactNativeAsyncStorage),
@@ -79,3 +87,12 @@ export const auth = (() => {
 })();
 
 export const db = getFirestore(app);
+
+// Modo de desenvolvimento: tudo roda no computador, sem tocar no Firebase real.
+const emulatorHost = clean(process.env.EXPO_PUBLIC_EMULATOR_HOST);
+const globalState = globalThis as { rdoEmulators?: boolean };
+if (__DEV__ && emulatorHost && !globalState.rdoEmulators) {
+  globalState.rdoEmulators = true;
+  connectAuthEmulator(auth, `http://${emulatorHost}:9099`, { disableWarnings: true });
+  connectFirestoreEmulator(db, emulatorHost, 8080);
+}

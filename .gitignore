@@ -51,3 +51,9 @@ app-example
 # generated native folders
 /ios
 /android
+
+# emuladores locais
+.emulator-data/
+*-debug.log
+
+firebase-export-*/
